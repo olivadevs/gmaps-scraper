@@ -1,0 +1,15 @@
+{
+  "name": "gmaps-scraper",
+  "version": "1.0.0",
+  "description": "Scraper de contactos gastronómicos desde Google Maps",
+  "main": "src/scraper.js",
+  "scripts": {
+    "start": "node src/scraper.js",
+    "dev": "node src/scraper.js"
+  },
+  "dependencies": {
+    "puppeteer": "^22.0.0",
+    "puppeteer-extra": "^3.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2"
+  }
+}
