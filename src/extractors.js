@@ -5,12 +5,17 @@ const PATTERNS = {
   // Mails: captura direcciones de email válidas
   email: /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g,
 
-  // WhatsApp: varios formatos posibles
+  // WhatsApp: sólo números con evidencia EXPLÍCITA de ser WhatsApp.
+  // Deliberadamente NO buscamos "cualquier número argentino": el fijo que el
+  // local publica no es su WhatsApp, y esa suposición llenaba la columna de
+  // falsos positivos que después no hay forma de distinguir de los buenos.
   whatsapp: [
-    /wa\.me\/(\+?[\d]{7,15})/g,                   // wa.me/5491112345678
-    /api\.whatsapp\.com\/send\?phone=([\d+]+)/g,   // api.whatsapp link
-    /whatsapp.*?(\+?[\d\s\-().]{8,20})/gi,         // texto "whatsapp: +54 9 11..."
-    /\+54\s?9?\s?11\s?[\d\s\-]{8,}/g,             // números AR con prefijo
+    /wa\.me\/(\+?\d{7,15})/gi,                          // wa.me/5491112345678
+    /(?:api\.)?whatsapp\.com\/send\/?\?phone=(\+?\d+)/gi, // link de "enviar mensaje"
+    // Texto tipo "WhatsApp: +54 9 11 ...". La ventana entre la palabra y el
+    // número es corta a propósito: con `.*?` sobre HTML minificado (todo en una
+    // línea) el match se enganchaba a un número a miles de caracteres de ahí.
+    /whatsapp[^\d+]{0,20}(\+?\d[\d\s\-().]{7,19})/gi,
   ],
 };
 
@@ -20,11 +25,40 @@ const EMAIL_BLACKLIST = [
   'wixpress.com', 'wordpress.com', 'squarespace.com',
   'sentry.io', 'googleapis.com', 'cloudflare.com',
   'w3.org', 'schema.org',
+  // CDNs y tags que aparecen al escanear el HTML crudo
+  'gstatic.com', 'jsdelivr.net', 'googletagmanager.com',
+  'bootstrapcdn.com', 'facebook.net', 'cloudfront.net',
+];
+
+// El regex de mail also matchea cosas como "logo@2x.png" de los srcset.
+const EXTENSIONES_ASSET = /\.(png|jpe?g|gif|svg|webp|avif|css|js|woff2?|ttf|mp4)$/i;
+
+// Buzones genéricos: si no hay mail del dominio propio, uno de estos es más
+// probable que sea del local y no de una persona suelta que aparece en la web.
+const PREFIJOS_CONTACTO = [
+  'info@', 'contacto@', 'contact@', 'hola@', 'reservas@',
+  'reservaciones@', 'eventos@', 'administracion@',
 ];
 
 // ─── Función principal de extracción ─────────────────────────────────────────
+// Lee texto, HTML y links de la página actual (los tres los usan los buscadores)
+function leerPagina(page) {
+  return page.evaluate(() => ({
+    text: document.body?.innerText || '',
+    html: document.body?.innerHTML || '',
+    links: [...document.querySelectorAll('a')].map(a => ({
+      href: a.href,
+      text: a.innerText,
+    })),
+  }));
+}
+
 async function extractContacts(page, websiteUrl) {
   const result = { email: null, whatsapp: null };
+
+  // Dominio del local, para poder preferir su propio mail por encima del de,
+  // por ejemplo, el estudio que le hizo la web.
+  const siteHost = hostOf(websiteUrl);
 
   try {
     await page.goto(websiteUrl, {
@@ -33,53 +67,22 @@ async function extractContacts(page, websiteUrl) {
     });
     await randomDelay(1500, 2500);
 
-    // Extraer todo el texto y HTML de la página
-    const pageContent = await page.evaluate(() => {
-      return {
-        text: document.body?.innerText || '',
-        html: document.body?.innerHTML || '',
-        links: [...document.querySelectorAll('a')].map(a => ({
-          href: a.href,
-          text: a.innerText,
-        })),
-      };
-    });
+    const pageContent = await leerPagina(page);
 
-    // Buscar emails
-    result.email = findEmail(pageContent);
-
-    // Buscar WhatsApp
+    result.email = findEmail(pageContent, siteHost);
     result.whatsapp = findWhatsApp(pageContent);
 
     // Si no encontramos, buscar en páginas de contacto
-    if (!result.email && !result.whatsapp) {
+    if (!result.email || !result.whatsapp) {
       const contactUrl = findContactPageUrl(pageContent.links, websiteUrl);
       if (contactUrl) {
         await page.goto(contactUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
         await randomDelay(1000, 2000);
 
-        const contactContent = await page.evaluate(() => ({
-          text: document.body?.innerText || '',
-          html: document.body?.innerHTML || '',
-          links: [...document.querySelectorAll('a')].map(a => ({
-            href: a.href,
-            text: a.innerText,
-          })),
-        }));
+        const contactContent = await leerPagina(page);
 
-        if (!result.email) result.email = findEmail(contactContent);
+        if (!result.email) result.email = findEmail(contactContent, siteHost);
         if (!result.whatsapp) result.whatsapp = findWhatsApp(contactContent);
-      }
-    }
-
-    // También buscar en mailto: links directamente
-    if (!result.email) {
-      const mailtoLinks = await page.evaluate(() =>
-        [...document.querySelectorAll('a[href^="mailto:"]')]
-          .map(a => a.href.replace('mailto:', '').split('?')[0])
-      );
-      if (mailtoLinks.length > 0) {
-        result.email = mailtoLinks[0];
       }
     }
 
@@ -91,46 +94,117 @@ async function extractContacts(page, websiteUrl) {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-function findEmail({ text, html }) {
-  const combined = text + ' ' + html;
-  const matches = combined.match(PATTERNS.email) || [];
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return null;
+  }
+}
 
-  const valid = matches.filter(email => {
-    const domain = email.split('@')[1]?.toLowerCase();
-    return domain && !EMAIL_BLACKLIST.some(b => domain.includes(b));
-  });
+function findEmail({ text, html, links }, siteHost) {
+  // Los mailto: van primero: son mails que el sitio publica a propósito, no
+  // algo que pescamos del HTML crudo.
+  const mailtos = (links || [])
+    .map(l => l.href || '')
+    .filter(h => h.toLowerCase().startsWith('mailto:'))
+    .map(h => {
+      const v = h.slice(7).split('?')[0];
+      try { return decodeURIComponent(v); } catch { return v; }
+    });
 
-  return valid[0] || null;
+  const enTexto = (text + ' ' + html).match(PATTERNS.email) || [];
+
+  return pickEmail([...mailtos, ...enTexto], siteHost);
+}
+
+// Elige el mail más probable del local entre todos los candidatos.
+function pickEmail(candidatos, siteHost) {
+  const vistos = new Set();
+  const validos = [];
+
+  for (const crudo of candidatos) {
+    const email = String(crudo || '').trim().toLowerCase();
+    if (!email || vistos.has(email)) continue;
+    vistos.add(email);
+
+    const dominio = email.split('@')[1];
+    if (!dominio) continue;
+    if (EMAIL_BLACKLIST.some(b => dominio.includes(b))) continue;
+    if (EXTENSIONES_ASSET.test(email)) continue;
+
+    validos.push(email);
+  }
+
+  if (!validos.length) return null;
+
+  // 1. El mail del dominio propio gana siempre. Si el sitio es parrilla.com.ar,
+  //    info@parrilla.com.ar es del local; el del footer con otro dominio suele
+  //    ser del estudio que hizo la web.
+  if (siteHost) {
+    const propio = validos.find(e => {
+      const d = e.split('@')[1];
+      return d === siteHost || d.endsWith('.' + siteHost) || siteHost.endsWith('.' + d);
+    });
+    if (propio) return propio;
+  }
+
+  // 2. Si no hay del dominio propio, un buzón genérico de contacto.
+  const generico = validos.find(e => PREFIJOS_CONTACTO.some(p => e.startsWith(p)));
+  if (generico) return generico;
+
+  // 3. Último recurso: el primero (que será un mailto si lo hubo).
+  return validos[0];
 }
 
 function findWhatsApp({ text, html, links }) {
-  // 1. Buscar links directos de WhatsApp
-  const waLink = links.find(l =>
-    l.href.includes('wa.me') || l.href.includes('api.whatsapp.com')
-  );
-  if (waLink) {
-    const match = waLink.href.match(/wa\.me\/(\+?[\d]+)/) ||
-                  waLink.href.match(/phone=([\d+]+)/);
-    if (match) return formatWhatsApp(match[1]);
+  // 1. Links directos de WhatsApp — la evidencia más fuerte que hay.
+  for (const l of links || []) {
+    const href = l.href || '';
+    if (!/wa\.me|whatsapp\.com/i.test(href)) continue;
+    const m = href.match(/wa\.me\/(\+?\d+)/i) || href.match(/phone=(\+?\d+)/i);
+    const wa = m && formatWhatsApp(m[1]);
+    if (wa) return wa;
   }
 
-  // 2. Buscar en el texto con regex
+  // 2. Texto y HTML. Recorremos TODOS los matches de cada patrón: antes, si el
+  //    primero resultaba inválido, se cortaba la búsqueda y se perdían los
+  //    siguientes, que podían ser buenos.
   const combined = text + ' ' + html;
   for (const pattern of PATTERNS.whatsapp) {
-    pattern.lastIndex = 0; // reset regex state
-    const match = pattern.exec(combined);
-    if (match) return formatWhatsApp(match[1] || match[0]);
+    pattern.lastIndex = 0;
+    let m;
+    while ((m = pattern.exec(combined)) !== null) {
+      if (m.index === pattern.lastIndex) pattern.lastIndex++; // evita loop infinito
+      const wa = formatWhatsApp(m[1] || m[0]);
+      if (wa) return wa;
+    }
   }
 
   return null;
 }
 
 function formatWhatsApp(number) {
-  // Limpiar y normalizar número
-  const clean = number.replace(/[\s\-().]/g, '');
-  // Asegurar que tenga prefijo internacional
-  if (clean.startsWith('0')) return null; // número local sin prefijo, no sirve
-  return clean.startsWith('+') ? clean : `+${clean}`;
+  const crudo = String(number || '').trim();
+  const tienePrefijo = crudo.startsWith('+');
+  let digits = crudo.replace(/\D/g, '');
+
+  if (!digits) return null;
+
+  // "011 4567-8900" o "0800..." son formatos locales: sin código de país no
+  // sirven para WhatsApp, y adivinarlo genera números que no existen.
+  if (!tienePrefijo && digits.startsWith('0')) return null;
+
+  // Sin prefijo internacional pero con pinta de número argentino → +54.
+  // El scraper es de CABA, así que es la suposición razonable.
+  if (!tienePrefijo && !digits.startsWith('54') && digits.length >= 8 && digits.length <= 11) {
+    digits = '54' + digits;
+  }
+
+  // E.164: entre 8 y 15 dígitos. Fuera de ese rango es basura del HTML.
+  if (digits.length < 8 || digits.length > 15) return null;
+
+  return '+' + digits;
 }
 
 function findContactPageUrl(links, baseUrl) {
@@ -149,4 +223,5 @@ function findContactPageUrl(links, baseUrl) {
   }
 }
 
-module.exports = { extractContacts };
+// findEmail/findWhatsApp/etc. se exportan para poder testearlos sin abrir un browser.
+module.exports = { extractContacts, findEmail, pickEmail, findWhatsApp, formatWhatsApp, hostOf };

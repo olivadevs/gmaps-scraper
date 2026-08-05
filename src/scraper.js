@@ -1,69 +1,144 @@
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+const NavigatorLanguages = require('puppeteer-extra-plugin-stealth/evasions/navigator.languages');
+const UserAgentOverride = require('puppeteer-extra-plugin-stealth/evasions/user-agent-override');
 const { extractContacts } = require('./extractors');
 const { saveResults, savePartial } = require('./storage');
 const { randomDelay, log } = require('./utils');
 const { loadProgress, saveProgress, clearProgress } = require('./progress');
 
-puppeteer.use(StealthPlugin());
+// Un solo idioma para toda la huella: el arg --lang, el header Accept-Language
+// y navigator.languages tienen que contar la misma historia. Si el header dice
+// es-AR y el JS dice en-US, esa contradicción sola alcanza para marcarnos.
+const LOCALE = 'es-AR,es';
+
+// Las dos evasiones de idioma de stealth vienen fijas en inglés ('en-US,en').
+// Las sacamos del set por defecto y las volvemos a enchufar configuradas.
+const stealth = StealthPlugin();
+stealth.enabledEvasions.delete('navigator.languages');
+stealth.enabledEvasions.delete('user-agent-override');
+puppeteer.use(stealth);
+puppeteer.use(NavigatorLanguages({ languages: LOCALE.split(',') }));
+puppeteer.use(UserAgentOverride({ locale: LOCALE }));
+
+// ─── Matriz de búsquedas: categorías × barrios ───────────────────────────────
+// Las búsquedas se generan combinando cada barrio con su set de categorías.
+// Para achicar la corrida, comentá barrios o categorías en vez de líneas sueltas.
+
+// Set completo — barrios con oferta gastronómica consolidada.
+const CATEGORIAS_FULL = [
+  'restaurantes',
+  'bares',
+  'pizzerías',
+  'cervecerías',
+  'sushi',
+  'hamburgueserías',
+  'heladerías',
+  'cafeterías',
+  'bares de copas',
+];
+
+// Set reducido — barrios residenciales/periféricos. Buscar "sushi" o
+// "bares de copas" ahí devuelve sobre todo locales de otras zonas, porque
+// Google Maps ensancha el radio cuando hay pocos resultados propios.
+const CATEGORIAS_CORE = [
+  'restaurantes',
+  'bares',
+  'pizzerías',
+  'hamburgueserías',
+  'heladerías',
+  'cafeterías',
+];
+
+const BARRIOS_FULL = [
+  // ── PALERMO ──────────────────────────────────────────
+  'Palermo',
+  // ── SAN TELMO / MONSERRAT / CENTRO ───────────────────
+  'San Telmo',
+  'Monserrat',
+  'microcentro',
+  // ── BELGRANO / NÚÑEZ / COLEGIALES ────────────────────
+  'Belgrano',
+  'Núñez',
+  'Colegiales',
+  // ── VILLA CRESPO / CHACARITA ─────────────────────────
+  'Villa Crespo',
+  'Chacarita',
+  // ── RECOLETA / RETIRO ────────────────────────────────
+  'Recoleta',
+  'Retiro',
+  // ── ALMAGRO / BOEDO / CABALLITO ──────────────────────
+  'Almagro',
+  'Boedo',
+  'Caballito',
+  // ── PUERTO MADERO / LA BOCA / BARRACAS ───────────────
+  'Puerto Madero',
+  'La Boca',
+  'Barracas',
+  // ── FLORES / VILLA DEL PARQUE ────────────────────────
+  'Flores',
+  'Villa del Parque',
+  // ── SAAVEDRA / VILLA URQUIZA ─────────────────────────
+  'Saavedra',
+  'Villa Urquiza',
+];
+
+const BARRIOS_CORE = [
+  // ── SUDOESTE ─────────────────────────────────────────
+  'Mataderos',
+  'Villa Lugano',
+  'Villa Soldati',
+  'Villa Riachuelo',
+  'Parque Avellaneda',
+  'Parque Chacabuco',
+  'Nueva Pompeya',   // "Pompeya" a secas es el mismo barrio: se busca una sola vez
+  // ── OESTE ────────────────────────────────────────────
+  'Liniers',
+  'Villa Luro',
+  'Versalles',
+  'Monte Castro',
+  'Villa Real',
+  'Villa Devoto',
+  // ── CENTRO-NORTE ─────────────────────────────────────
+  'Paternal',
+];
+
+// Sub-zonas que conviene buscar aparte del barrio madre: Google Maps las trata
+// como polígonos propios y devuelve locales que "Palermo" solo no trae.
+const BUSQUEDAS_EXTRA = [
+  'restaurantes Palermo Soho Buenos Aires',
+  'restaurantes Palermo Hollywood Buenos Aires',
+  'bares Palermo Soho Buenos Aires',
+  'bares Palermo Hollywood Buenos Aires',
+];
+
+function buildSearches() {
+  const out = [];
+  for (const barrio of BARRIOS_FULL) {
+    for (const cat of CATEGORIAS_FULL) out.push(`${cat} ${barrio} Buenos Aires`);
+  }
+  for (const barrio of BARRIOS_CORE) {
+    for (const cat of CATEGORIAS_CORE) out.push(`${cat} ${barrio} Buenos Aires`);
+  }
+  out.push(...BUSQUEDAS_EXTRA);
+  return [...new Set(out)];
+}
 
 const CONFIG = {
-  searches: [
-    // ── PALERMO ──────────────────────────────────────────
-    'restaurantes Palermo Soho Buenos Aires',
-    'restaurantes Palermo Hollywood Buenos Aires',
-    'bares Palermo Buenos Aires',
-    'cafeterías Palermo Buenos Aires',
+  searches: buildSearches(),
 
-    // ── SAN TELMO / MONSERRAT / CENTRO ───────────────────
-    'restaurantes San Telmo Buenos Aires',
-    'bares San Telmo Buenos Aires',
-    'restaurantes Monserrat Buenos Aires',
-    'restaurantes microcentro Buenos Aires',
-
-    // ── BELGRANO / NÚÑEZ / COLEGIALES ────────────────────
-    'restaurantes Belgrano Buenos Aires',
-    'restaurantes Núñez Buenos Aires',
-    'restaurantes Colegiales Buenos Aires',
-    'bares Belgrano Buenos Aires',
-
-    // ── VILLA CRESPO / CHACARITA / VILLA ORTÚZAR ─────────
-    'restaurantes Villa Crespo Buenos Aires',
-    'restaurantes Chacarita Buenos Aires',
-    'bares Villa Crespo Buenos Aires',
-
-    // ── RECOLETA / RETIRO / BARRIO NORTE ─────────────────
-    'restaurantes Recoleta Buenos Aires',
-    'bares Recoleta Buenos Aires',
-    'restaurantes Retiro Buenos Aires',
-
-    // ── ALMAGRO / BOEDO / CABALLITO ──────────────────────
-    'restaurantes Almagro Buenos Aires',
-    'restaurantes Boedo Buenos Aires',
-    'restaurantes Caballito Buenos Aires',
-
-    // ── PUERTO MADERO / LA BOCA / BARRACAS ───────────────
-    'restaurantes Puerto Madero Buenos Aires',
-    'restaurantes La Boca Buenos Aires',
-    'restaurantes Barracas Buenos Aires',
-
-    // ── FLORES / FLORESTA / VILLA DEL PARQUE ─────────────
-    'restaurantes Flores Buenos Aires',
-    'restaurantes Villa del Parque Buenos Aires',
-
-    // ── SAAVEDRA / VILLA URQUIZA / VILLA PUEYRREDÓN ──────
-    'restaurantes Saavedra Buenos Aires',
-    'restaurantes Villa Urquiza Buenos Aires',
-  ],
-
-  maxResultsPerSearch: 20,
+  // 40 en vez de 20: la pausa de 45-90s entre búsquedas se paga igual saque 20
+  // o 40 locales, así que repartirla entre más resultados abarata el costo por
+  // local. Scrollear un feed ya abierto además es menos sospechoso para Google
+  // que disparar una búsqueda nueva.
+  maxResultsPerSearch: 40,
 
   delayBetweenPlaces: [8000, 15000],
   delayBetweenSearches: [45000, 90000],
   delayAfterCaptcha: [120000, 180000],
 
   outputFile: './resultados_caba.csv',
-  headless: 'new',
+  headless: true,
 };
 
 async function scrapeGoogleMaps() {
@@ -89,12 +164,26 @@ async function scrapeGoogleMaps() {
   const mapsPage = await browser.newPage();
   const sitePage = await browser.newPage();
 
+  // sitePage sólo existe para leer texto y links buscando mails/WhatsApp: no
+  // necesita imágenes, video ni fuentes, que en sitios de gastronomía son casi
+  // todo el peso. NO se lo aplicamos a mapsPage — Maps sí los necesita, y
+  // interceptar ahí sería una señal más para el detector.
+  const RECURSOS_BLOQUEADOS = new Set(['image', 'media', 'font']);
+  await sitePage.setRequestInterception(true);
+  sitePage.on('request', (req) => {
+    try {
+      if (RECURSOS_BLOQUEADOS.has(req.resourceType())) req.abort();
+      else req.continue();
+    } catch {
+      // la request ya se resolvió sola (navegación cancelada) — nada que hacer
+    }
+  });
+
   for (const p of [mapsPage, sitePage]) {
-    await p.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-      '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-    );
-    await p.setExtraHTTPHeaders({ 'Accept-Language': 'es-AR,es;q=0.9,en;q=0.8' });
+    // No llamar acá a setUserAgent() ni a setExtraHTTPHeaders({'Accept-Language'}):
+    // ambos pisan lo que setea la evasión user-agent-override (UA, platform, UA
+    // hints e idioma), que es justo lo que la mantiene coherente. El UA lo pone
+    // el plugin usando el Chrome real, sin la parte "Headless".
     await p.setViewport({ width: 1280, height: 900 });
   }
 
@@ -104,14 +193,17 @@ async function scrapeGoogleMaps() {
       log(`\n🔍 [${s + 1}/${CONFIG.searches.length}] Buscando: "${query}"`);
 
       const searchUrl = `https://www.google.com/maps/search/${encodeURIComponent(query)}?hl=es-AR`;
-      await mapsPage.goto(searchUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+      // 'domcontentloaded' y no 'networkidle2': Maps deja conexiones vivas, así
+      // que esperar a que la red se aquiete es esperar de gusto. La señal real
+      // de que cargó la da el waitForSelector del feed, dentro de collectPlaceUrls.
+      await mapsPage.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await randomDelay(2000, 4000);
 
       await handleConsent(mapsPage);
       if (await isBlocked(mapsPage)) {
         log('⚠️  CAPTCHA / bloqueo detectado. Esperando antes de reintentar...');
         await randomDelay(...CONFIG.delayAfterCaptcha);
-        await mapsPage.goto(searchUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+        await mapsPage.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
         if (await isBlocked(mapsPage)) {
           log('⚠️  Sigue bloqueado. Salteando esta búsqueda.');
           continue;
@@ -216,12 +308,15 @@ async function collectPlaceUrls(page, maxResults) {
 
     if (urls.size >= maxResults) break;
 
+    // 1500px y no 800: al pedir 40 resultados en vez de 20 hacen falta más
+    // vueltas, y cada vuelta cuesta 1,5-3s de espera. Sigue siendo un scroll
+    // plausible para un humano.
     await page.evaluate(() => {
       const feed = document.querySelector('[role="feed"]');
       if (feed) {
-        feed.scrollBy(0, 800);
+        feed.scrollBy(0, 1500);
       } else {
-        window.scrollBy(0, 800);
+        window.scrollBy(0, 1500);
       }
     });
 
@@ -234,15 +329,21 @@ async function collectPlaceUrls(page, maxResults) {
 
 // ─── Scrapear página de un local ─────────────────────────────────────────────
 async function scrapePlacePage(mapsPage, sitePage, url) {
-  await mapsPage.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
-  await randomDelay(2000, 4000);
+  await mapsPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-  // Esperar que cargue el header del lugar
+  // Esperamos la señal concreta (el h1 de la ficha) en vez de a que la red se
+  // aquiete. Antes hacíamos las dos cosas, y 'networkidle2' sólo agregaba
+  // segundos muertos por local. Timeout un poco más largo porque ya no venimos
+  // de la espera previa.
   try {
-    await mapsPage.waitForSelector('h1', { timeout: 10000 });
+    await mapsPage.waitForSelector('h1', { timeout: 15000 });
   } catch {
     return null;
   }
+
+  // Margen para que terminen de pintarse teléfono, dirección y web, que llegan
+  // con el panel pero no necesariamente junto al h1.
+  await randomDelay(2000, 4000);
 
   const basicData = await mapsPage.evaluate(() => {
     const norm = (s) => (s || '').trim() || null;
