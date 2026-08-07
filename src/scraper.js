@@ -1,25 +1,56 @@
-const puppeteer = require('puppeteer-extra');
-const StealthPlugin = require('puppeteer-extra-plugin-stealth');
-const NavigatorLanguages = require('puppeteer-extra-plugin-stealth/evasions/navigator.languages');
-const UserAgentOverride = require('puppeteer-extra-plugin-stealth/evasions/user-agent-override');
-const { extractContacts } = require('./extractors');
+const { lanzarBrowser, nuevaPagina, bloquearRecursosPesados } = require('./browser');
+const { extractContacts, extraerRating } = require('./extractors');
 const { saveResults, savePartial } = require('./storage');
 const { randomDelay, log } = require('./utils');
 const { loadProgress, saveProgress, clearProgress } = require('./progress');
 
-// Un solo idioma para toda la huella: el arg --lang, el header Accept-Language
-// y navigator.languages tienen que contar la misma historia. Si el header dice
-// es-AR y el JS dice en-US, esa contradicción sola alcanza para marcarnos.
-const LOCALE = 'es-AR,es';
+// ─── Validación de argumentos ────────────────────────────────────────────────
+// Un argumento mal escrito no puede arrancar en silencio la corrida completa.
+// Pasó con `npm run dev piloto:visible`: npm corrió el script "dev" y dejó
+// "piloto:visible" como argumento suelto, así que en vez de una muestra de 6
+// minutos se lanzaron 25 horas de trabajo sin un solo aviso.
+const FLAGS_VALIDOS = {
+  '--piloto':  'corre una muestra chica y diagnostica los selectores de Maps',
+  '--reset':   'borra el progreso guardado y empieza de cero',
+  '--visible': 'abre el browser en vez de correr headless',
+  '--help':    'muestra esta ayuda',
+  '-h':        'idem --help',
+};
 
-// Las dos evasiones de idioma de stealth vienen fijas en inglés ('en-US,en').
-// Las sacamos del set por defecto y las volvemos a enchufar configuradas.
-const stealth = StealthPlugin();
-stealth.enabledEvasions.delete('navigator.languages');
-stealth.enabledEvasions.delete('user-agent-override');
-puppeteer.use(stealth);
-puppeteer.use(NavigatorLanguages({ languages: LOCALE.split(',') }));
-puppeteer.use(UserAgentOverride({ locale: LOCALE }));
+function mostrarUso(salida) {
+  salida('\nUso:');
+  salida('  npm start                corrida completa (277 búsquedas, ~18 h)');
+  salida('  npm run piloto           muestra de validación (~6 min)');
+  salida('  npm run piloto:visible   idem, con el browser a la vista');
+  salida('\nFlags:');
+  for (const [flag, desc] of Object.entries(FLAGS_VALIDOS)) {
+    salida(`  ${flag.padEnd(11)}${desc}`);
+  }
+  salida('\nEn "npm run <script>", la primera palabra después de run es el nombre');
+  salida('del script: "npm run dev --piloto" corre dev, no el piloto.');
+  salida('');
+}
+
+function validarArgumentos() {
+  const args = process.argv.slice(2);
+
+  if (args.includes('--help') || args.includes('-h')) {
+    mostrarUso(console.log);
+    process.exit(0);
+  }
+
+  const desconocidos = args.filter(a => !(a in FLAGS_VALIDOS));
+  if (desconocidos.length) {
+    const plural = desconocidos.length > 1 ? 's' : '';
+    console.error(`\n✗ Argumento${plural} desconocido${plural}: ${desconocidos.join(', ')}`);
+    console.error('  No arranco: con un flag mal escrito no hay forma de saber si');
+    console.error('  querías el piloto o la corrida completa.');
+    mostrarUso(console.error);
+    process.exit(1);
+  }
+}
+
+validarArgumentos();
 
 // ─── Matriz de búsquedas: categorías × barrios ───────────────────────────────
 // Las búsquedas se generan combinando cada barrio con su set de categorías.
@@ -141,6 +172,85 @@ const CONFIG = {
   headless: true,
 };
 
+// ─── Modo piloto ─────────────────────────────────────────────────────────────
+// `npm run piloto` corre una muestra chica para confirmar que los selectores de
+// Maps sigan vigentes ANTES de largar la corrida larga. Un selector viejo no
+// rompe el scraper: devuelve la columna en null, y eso recién se nota horas
+// después. Escribe en archivos propios para no tocar la corrida real.
+const MODO_PILOTO = process.argv.includes('--piloto');
+
+if (MODO_PILOTO) {
+  Object.assign(CONFIG, {
+    // Tres búsquedas de barrios y categorías distintas, para no validar los
+    // selectores contra un solo tipo de ficha.
+    searches: [
+      'restaurantes Palermo Buenos Aires',
+      'cafeterías Villa Crespo Buenos Aires',
+      'pizzerías Caballito Buenos Aires',
+    ],
+    maxResultsPerSearch: 5,
+    // Delays más cortos que en producción: son 15 locales, no 2400, y a ese
+    // volumen el riesgo de que Google se moleste es bajo.
+    delayBetweenPlaces: [4000, 7000],
+    delayBetweenSearches: [15000, 25000],
+    outputFile: './piloto.csv',
+  });
+}
+
+// --visible abre el browser para poder mirar la ficha cuando algo no matchea.
+if (process.argv.includes('--visible')) CONFIG.headless = false;
+
+// ─── Diagnóstico de selectores ───────────────────────────────────────────────
+// Cobertura mínima razonable de cada campo. Los primeros salen de datos que
+// Maps muestra casi siempre, así que si vienen bajos el selector está roto.
+// Los últimos dependen del local: muchos no publican teléfono ni tienen web.
+const COBERTURA_ESPERADA = [
+  { campo: 'nombre',    minimo: 0.95, nota: 'h1 de la ficha' },
+  { campo: 'direccion', minimo: 0.90, nota: 'aria-label "Dirección:"' },
+  { campo: 'categoria', minimo: 0.85, nota: 'button[jsaction*="category"]' },
+  { campo: 'rating',    minimo: 0.75, nota: 'aria-label "... estrellas"' },
+  { campo: 'telefono',  minimo: 0.60, nota: 'aria-label "Teléfono:"' },
+  { campo: 'website',   minimo: 0.30, nota: 'link a[data-item-id="authority"]' },
+];
+
+function diagnosticarSelectores(results) {
+  console.log('\n─── Diagnóstico de selectores ──────────────────────────────');
+
+  if (!results.length) {
+    console.log('  Sin resultados: no hay nada que evaluar.');
+    console.log('  Revisá si Google bloqueó la sesión o si cambió el selector');
+    console.log('  del feed de resultados en collectPlaceUrls().');
+    console.log('────────────────────────────────────────────────────────────');
+    return;
+  }
+
+  const flojos = [];
+  for (const { campo, minimo, nota } of COBERTURA_ESPERADA) {
+    const con = results.filter(r => r[campo]).length;
+    const pct = con / results.length;
+    if (pct < minimo) flojos.push({ campo, minimo, nota });
+    console.log(
+      `  ${pct >= minimo ? '✓' : '✗'} ${campo.padEnd(10)}` +
+      `${String(con).padStart(3)}/${results.length}` +
+      `${String(Math.round(pct * 100)).padStart(5)}%`
+    );
+  }
+
+  console.log('');
+  if (!flojos.length) {
+    console.log('  ✅ Todos los campos vienen poblados: los selectores siguen');
+    console.log('     vigentes y se puede largar la corrida completa.');
+  } else {
+    console.log(`  ⚠️  ${flojos.length} campo(s) por debajo de lo esperado:`);
+    for (const f of flojos) {
+      console.log(`     · ${f.campo} — esperaba ≥${Math.round(f.minimo * 100)}% · ${f.nota}`);
+    }
+    console.log('     Corregí esos selectores en scrapePlacePage() antes de');
+    console.log('     largar la corrida larga, o vas a llenar el CSV de nulls.');
+  }
+  console.log('────────────────────────────────────────────────────────────');
+}
+
 async function scrapeGoogleMaps() {
   if (process.argv.includes('--reset')) clearProgress();
 
@@ -148,44 +258,21 @@ async function scrapeGoogleMaps() {
   const allResults = [...savedResults];
   const seenUrls = new Set(completedUrls);
 
-  log('Iniciando scraper multi-búsqueda...');
-
-  const browser = await puppeteer.launch({
-    headless: CONFIG.headless,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-blink-features=AutomationControlled',
-      '--lang=es-AR,es',
-      '--window-size=1280,900',
-    ],
-  });
-
-  const mapsPage = await browser.newPage();
-  const sitePage = await browser.newPage();
-
-  // sitePage sólo existe para leer texto y links buscando mails/WhatsApp: no
-  // necesita imágenes, video ni fuentes, que en sitios de gastronomía son casi
-  // todo el peso. NO se lo aplicamos a mapsPage — Maps sí los necesita, y
-  // interceptar ahí sería una señal más para el detector.
-  const RECURSOS_BLOQUEADOS = new Set(['image', 'media', 'font']);
-  await sitePage.setRequestInterception(true);
-  sitePage.on('request', (req) => {
-    try {
-      if (RECURSOS_BLOQUEADOS.has(req.resourceType())) req.abort();
-      else req.continue();
-    } catch {
-      // la request ya se resolvió sola (navegación cancelada) — nada que hacer
-    }
-  });
-
-  for (const p of [mapsPage, sitePage]) {
-    // No llamar acá a setUserAgent() ni a setExtraHTTPHeaders({'Accept-Language'}):
-    // ambos pisan lo que setea la evasión user-agent-override (UA, platform, UA
-    // hints e idioma), que es justo lo que la mantiene coherente. El UA lo pone
-    // el plugin usando el Chrome real, sin la parte "Headless".
-    await p.setViewport({ width: 1280, height: 900 });
+  if (MODO_PILOTO) {
+    log(`🧪 MODO PILOTO — ${CONFIG.searches.length} búsquedas × ${CONFIG.maxResultsPerSearch} locales → ${CONFIG.outputFile}`);
+    log('   Objetivo: confirmar que los selectores de Maps sigan vigentes.');
+  } else {
+    log(`Iniciando scraper multi-búsqueda — ${CONFIG.searches.length} búsquedas...`);
   }
+
+  const browser = await lanzarBrowser({ headless: CONFIG.headless });
+
+  const mapsPage = await nuevaPagina(browser);
+  const sitePage = await nuevaPagina(browser);
+
+  // sitePage sólo lee texto y links buscando mails/WhatsApp. A mapsPage no se lo
+  // aplicamos: Maps sí necesita esos recursos.
+  await bloquearRecursosPesados(sitePage);
 
   try {
     for (let s = lastSearchIndex; s < CONFIG.searches.length; s++) {
@@ -251,6 +338,8 @@ async function scrapeGoogleMaps() {
     await saveResults(allResults, CONFIG.outputFile);
     clearProgress();
     log(`\n✅ Terminado. ${allResults.length} locales únicos guardados.`);
+
+    if (MODO_PILOTO) diagnosticarSelectores(allResults);
 
   } finally {
     await browser.close();
@@ -400,16 +489,13 @@ async function scrapePlacePage(mapsPage, sitePage, url) {
       }
     }
 
-    // Rating — buscamos un span con aria-label tipo "4,5 estrellas"
-    let rating = null;
-    const ratingEl = document.querySelector('span[aria-label*="estrella"], span[aria-label*="star"]');
-    if (ratingEl) {
-      const m = (ratingEl.getAttribute('aria-label') || '').match(/[\d,.]+/);
-      if (m) rating = m[0].replace(',', '.');
-    }
-
-    return { nombre, telefono, direccion, categoria, website, rating };
+    return { nombre, telefono, direccion, categoria, website };
   });
+
+  // El rating va en su propio evaluate porque extraerRating() se comparte con
+  // backfill-rating.js: si Maps vuelve a cambiar ese markup, se toca un solo
+  // lugar y los dos programas quedan arreglados.
+  const rating = await mapsPage.evaluate(extraerRating);
 
   let contactosWeb = { email: null, whatsapp: null };
   if (basicData.website) {
@@ -423,6 +509,7 @@ async function scrapePlacePage(mapsPage, sitePage, url) {
 
   return {
     ...basicData,
+    rating,
     ...contactosWeb,
     url,
     fechaScraping: new Date().toISOString(),

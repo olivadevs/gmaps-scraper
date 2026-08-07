@@ -1,5 +1,10 @@
 const fs = require('fs');
-const PROGRESS_FILE = './progreso.json';
+
+// El piloto lleva su propio archivo de progreso: si compartiera el de la corrida
+// real, una prueba de 15 locales pisaría el avance de la corrida larga.
+const PROGRESS_FILE = process.argv.includes('--piloto')
+  ? './progreso_piloto.json'
+  : './progreso.json';
 
 function loadProgress() {
   if (!fs.existsSync(PROGRESS_FILE)) {

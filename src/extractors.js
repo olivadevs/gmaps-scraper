@@ -223,5 +223,35 @@ function findContactPageUrl(links, baseUrl) {
   }
 }
 
+// ─── Extracción dentro de la ficha de Maps ───────────────────────────────────
+// OJO: esta función NO corre en Node. Se serializa y se ejecuta dentro del
+// browser vía page.evaluate(), así que no puede usar nada de este módulo ni
+// cerrar sobre variables de acá.
+//
+// La comparten scraper.js y backfill-rating.js: si Maps vuelve a cambiar el
+// markup del rating, se arregla en un solo lugar.
+//
+// Maps mete un span placeholder con aria-label " estrellas", sin número, y a
+// veces queda ANTES del real en el DOM. Con querySelector se agarraba ése y el
+// rating salía null: así se perdió el 63% de los ratings en la primera corrida.
+// Por eso se recorren todos los candidatos hasta encontrar uno con número.
+//
+// El patrón va anclado a la etiqueta completa a propósito: las filas del
+// desglose de opiniones dicen "5 estrellas, 6.610 opiniones" y, sin anclar,
+// devolverían un 5,0 falso.
+function extraerRating() {
+  for (const el of document.querySelectorAll('span[aria-label*="estrella"], span[aria-label*="star"]')) {
+    const al = (el.getAttribute('aria-label') || '').trim();
+    const m = al.match(/^(\d+(?:[.,]\d+)?)\s+(?:estrellas?|stars?)$/i);
+    if (!m) continue;
+    const valor = parseFloat(m[1].replace(',', '.'));
+    if (valor >= 1 && valor <= 5) return valor.toFixed(1);
+  }
+  return null;
+}
+
 // findEmail/findWhatsApp/etc. se exportan para poder testearlos sin abrir un browser.
-module.exports = { extractContacts, findEmail, pickEmail, findWhatsApp, formatWhatsApp, hostOf };
+module.exports = {
+  extractContacts, findEmail, pickEmail, findWhatsApp, formatWhatsApp, hostOf,
+  extraerRating,
+};

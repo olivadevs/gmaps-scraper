@@ -5,7 +5,10 @@
   "main": "src/scraper.js",
   "scripts": {
     "start": "node src/scraper.js",
-    "dev": "node src/scraper.js"
+    "dev": "node src/scraper.js",
+    "piloto": "node src/scraper.js --piloto --reset",
+    "piloto:visible": "node src/scraper.js --piloto --reset --visible",
+    "backfill": "node src/backfill-rating.js"
   },
   "dependencies": {
     "puppeteer": "^25.5.0",
