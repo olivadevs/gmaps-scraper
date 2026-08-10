@@ -13,6 +13,7 @@
 const fs = require('fs');
 const { lanzarBrowser, nuevaPagina, bloquearRecursosPesados } = require('./browser');
 const { extractContacts } = require('./extractors');
+const { clasificarSitio } = require('./sitios');
 const { savePartial } = require('./storage');
 const { randomDelay, log } = require('./utils');
 const { listarZonas, resolverZona, archivosDe } = require('./zonas');
@@ -68,6 +69,15 @@ function validarArgumentos() {
 // tiene sentido rehacerlos.
 function estaPendiente(local, forzar) {
   if (!local.website) return false;
+
+  // Instagram queda afuera incluso con --forzar: es una SPA detrás de login y
+  // rastrear su HTML rindió 5% de contactos contra 62% de los sitios propios.
+  // El contacto ahí es el handle, que sale de clasificar la URL sin visitar
+  // nada. En CABA eso ahorra visitar 445 de 1189 sitios. Facebook y Linktree
+  // SÍ se visitan: rinden 52% y 77%.
+  const tipo = local.tipoSitio || clasificarSitio(local.website).tipo;
+  if (tipo === 'instagram') return false;
+
   if (forzar) return true;
   return !local.contactosAt && !local.email && !local.whatsapp;
 }

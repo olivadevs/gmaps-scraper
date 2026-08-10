@@ -1,7 +1,14 @@
 const fs = require('fs');
 const path = require('path');
 
-const HEADERS = ['nombre', 'categoria', 'direccion', 'telefono', 'email', 'whatsapp', 'website', 'rating', 'url', 'fechaScraping'];
+// `instagram` y `tipoSitio` van pegados a `website` porque salen de clasificarlo:
+// en CABA el 37% de los locales pone su Instagram donde debería ir la web, y sin
+// estas columnas ese contacto queda invisible en el CSV.
+const HEADERS = [
+  'nombre', 'categoria', 'direccion', 'telefono',
+  'email', 'whatsapp', 'instagram',
+  'website', 'tipoSitio', 'rating', 'url', 'fechaScraping',
+];
 
 function toCsv(results) {
   return [

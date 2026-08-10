@@ -1,5 +1,6 @@
 const { lanzarBrowser, nuevaPagina } = require('./browser');
 const { extraerRating } = require('./extractors');
+const { clasificarSitio } = require('./sitios');
 const { saveResults, savePartial } = require('./storage');
 const { randomDelay, log } = require('./utils');
 const { loadProgress, saveProgress, clearProgress } = require('./progress');
@@ -450,8 +451,15 @@ async function scrapePlacePage(mapsPage, url) {
   // Queda para la fase 2 (src/contactos.js), que recorre los sitios en paralelo
   // y sin esas pausas. Los campos se dejan en null para que el CSV mantenga
   // siempre las mismas columnas, corra o no la fase 2.
+  // Maps deja poner cualquier URL como "sitio web", y muchos locales ponen su
+  // Instagram. Clasificarlo acá evita que la fase 2 pierda tiempo rastreando una
+  // SPA detrás de login, y deja el handle en su propia columna.
+  const { tipo, instagram } = clasificarSitio(basicData.website);
+
   return {
     ...basicData,
+    tipoSitio: tipo,
+    instagram,
     rating,
     email: null,
     whatsapp: null,

@@ -8,6 +8,7 @@
     "dev": "node src/scraper.js",
     "piloto": "node src/scraper.js --piloto --reset",
     "piloto:visible": "node src/scraper.js --piloto --reset --visible",
+    "clasificar": "node src/clasificar.js",
     "contactos": "node src/contactos.js",
     "todo": "node src/scraper.js && node src/contactos.js",
     "backfill": "node src/backfill-rating.js"
