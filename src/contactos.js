@@ -73,8 +73,14 @@ function estaPendiente(local, forzar) {
   // Instagram queda afuera incluso con --forzar: es una SPA detrás de login y
   // rastrear su HTML rindió 5% de contactos contra 62% de los sitios propios.
   // El contacto ahí es el handle, que sale de clasificar la URL sin visitar
-  // nada. En CABA eso ahorra visitar 445 de 1189 sitios. Facebook y Linktree
-  // SÍ se visitan: rinden 52% y 77%.
+  // nada. En CABA eso ahorra visitar 445 de 1189 sitios (~9 min de fase 2).
+  //
+  // No es gratis y la decisión fue deliberada: de esos 445, 23 sí daban un mail
+  // o WhatsApp al visitarlos. Pero los 23 ya eran contactables por su handle,
+  // así que lo que se pierde son canales secundarios, no locales alcanzables.
+  //
+  // Facebook y Linktree SÍ se visitan: rinden 52% y 77%. Meterlos en la misma
+  // bolsa de "redes sociales" tiraría contactos que hoy funcionan.
   const tipo = local.tipoSitio || clasificarSitio(local.website).tipo;
   if (tipo === 'instagram') return false;
 
