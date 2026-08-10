@@ -1,5 +1,5 @@
-const { lanzarBrowser, nuevaPagina, bloquearRecursosPesados } = require('./browser');
-const { extractContacts, extraerRating } = require('./extractors');
+const { lanzarBrowser, nuevaPagina } = require('./browser');
+const { extraerRating } = require('./extractors');
 const { saveResults, savePartial } = require('./storage');
 const { randomDelay, log } = require('./utils');
 const { loadProgress, saveProgress, clearProgress } = require('./progress');
@@ -192,12 +192,9 @@ async function scrapeGoogleMaps() {
 
   const browser = await lanzarBrowser({ headless: CONFIG.headless });
 
+  // Una sola página: los sitios web de los locales ya no se visitan acá, sino
+  // en la fase 2 (src/contactos.js).
   const mapsPage = await nuevaPagina(browser);
-  const sitePage = await nuevaPagina(browser);
-
-  // sitePage sólo lee texto y links buscando mails/WhatsApp. A mapsPage no se lo
-  // aplicamos: Maps sí necesita esos recursos.
-  await bloquearRecursosPesados(sitePage);
 
   try {
     for (let s = lastSearchIndex; s < CONFIG.searches.length; s++) {
@@ -236,7 +233,7 @@ async function scrapeGoogleMaps() {
       for (let i = 0; i < nuevos.length; i++) {
         log(`   [${i + 1}/${nuevos.length}] Procesando...`);
         try {
-          const data = await scrapePlacePage(mapsPage, sitePage, nuevos[i]);
+          const data = await scrapePlacePage(mapsPage, nuevos[i]);
           if (data && data.nombre) {
             allResults.push(data);
             seenUrls.add(nuevos[i]);
@@ -278,6 +275,18 @@ async function scrapeGoogleMaps() {
     log(`\n✅ Terminado. ${allResults.length} locales únicos guardados.`);
 
     if (MODO_PILOTO) diagnosticarSelectores(allResults);
+
+    // Fase 1 no trae mails ni WhatsApps: sin este aviso, el CSV parece haber
+    // salido mal.
+    const conWeb = allResults.filter(r => r.website).length;
+    if (conWeb) {
+      const flags = [
+        ZONA.clave !== ZONA_POR_DEFECTO ? `--zona=${ZONA.clave}` : '',
+        MODO_PILOTO ? '--piloto' : '',
+      ].filter(Boolean).join(' ');
+      console.log(`\n📇 Fase 2: faltan los contactos de ${conWeb} locales con sitio web.`);
+      console.log(`   Corré:  npm run contactos${flags ? ' -- ' + flags : ''}`);
+    }
 
   } finally {
     await browser.close();
@@ -355,7 +364,7 @@ async function collectPlaceUrls(page, maxResults) {
 }
 
 // ─── Scrapear página de un local ─────────────────────────────────────────────
-async function scrapePlacePage(mapsPage, sitePage, url) {
+async function scrapePlacePage(mapsPage, url) {
   await mapsPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
   // Esperamos la señal concreta (el h1 de la ficha) en vez de a que la red se
@@ -435,20 +444,17 @@ async function scrapePlacePage(mapsPage, sitePage, url) {
   // lugar y los dos programas quedan arreglados.
   const rating = await mapsPage.evaluate(extraerRating);
 
-  let contactosWeb = { email: null, whatsapp: null };
-  if (basicData.website) {
-    try {
-      contactosWeb = await extractContacts(sitePage, basicData.website);
-      await randomDelay(1000, 2500);
-    } catch (err) {
-      log(`     · Sitio web falló: ${err.message}`);
-    }
-  }
-
+  // El mail y el WhatsApp NO se buscan acá. Visitar el sitio del local es
+  // trabajo contra terceros, no contra Google, pero hacerlo dentro de este loop
+  // lo obligaba a pagar los delays de 8-15s pensados para no irritar a Maps.
+  // Queda para la fase 2 (src/contactos.js), que recorre los sitios en paralelo
+  // y sin esas pausas. Los campos se dejan en null para que el CSV mantenga
+  // siempre las mismas columnas, corra o no la fase 2.
   return {
     ...basicData,
     rating,
-    ...contactosWeb,
+    email: null,
+    whatsapp: null,
     url,
     fechaScraping: new Date().toISOString(),
   };
