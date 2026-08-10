@@ -15,7 +15,10 @@ const { extraerRating } = require('./extractors');
 const { savePartial } = require('./storage');
 const { randomDelay, log } = require('./utils');
 
+const { listarZonas, resolverZona, archivosDe } = require('./zonas');
+
 const FLAGS_VALIDOS = ['--piloto', '--visible', '--help', '-h'];
+const esFlagValido = (a) => FLAGS_VALIDOS.includes(a) || a.startsWith('--zona=');
 const CHECKPOINT_CADA = 25;
 const DELAY_ENTRE_FICHAS = [2000, 4000];
 
@@ -24,18 +27,28 @@ function validarArgumentos() {
   if (args.includes('--help') || args.includes('-h')) {
     console.log('\nRellena el campo rating de los locales que quedaron sin él.\n');
     console.log('Uso:');
-    console.log('  npm run backfill              sobre resultados_caba.csv/.json');
-    console.log('  node src/backfill-rating.js --piloto    sobre piloto.csv/.json');
+    console.log('  npm run backfill                       sobre la zona por defecto');
+    console.log('  npm run backfill -- --zona=<clave>     sobre otra zona');
+    console.log('  npm run backfill -- --piloto           sobre los archivos del piloto');
     console.log('\nFlags:');
-    console.log('  --piloto    trabaja sobre los archivos del piloto');
-    console.log('  --visible   abre el browser en vez de correr headless');
+    console.log('  --piloto        trabaja sobre los archivos del piloto');
+    console.log('  --visible       abre el browser en vez de correr headless');
+    console.log('  --zona=<clave>  zona a rellenar');
+    console.log(`\nZonas disponibles: ${listarZonas().join(', ')}`);
     console.log('');
     process.exit(0);
   }
-  const desconocidos = args.filter(a => !FLAGS_VALIDOS.includes(a));
+  const desconocidos = args.filter(a => !esFlagValido(a));
   if (desconocidos.length) {
     console.error(`\n✗ Argumento(s) desconocido(s): ${desconocidos.join(', ')}`);
-    console.error(`  Válidos: ${FLAGS_VALIDOS.join(', ')}\n`);
+    console.error(`  Válidos: ${FLAGS_VALIDOS.join(', ')}, --zona=<clave>\n`);
+    process.exit(1);
+  }
+
+  if (!resolverZona()) {
+    const pedida = args.find(a => a.startsWith('--zona=')).slice('--zona='.length);
+    console.error(`\n✗ La zona "${pedida}" no existe.`);
+    console.error(`  Disponibles: ${listarZonas().join(', ')}\n`);
     process.exit(1);
   }
 }
@@ -43,7 +56,8 @@ function validarArgumentos() {
 async function backfillRating() {
   validarArgumentos();
 
-  const salida = process.argv.includes('--piloto') ? './piloto.csv' : './resultados_caba.csv';
+  const zona = resolverZona();
+  const salida = archivosDe(zona.clave, process.argv.includes('--piloto')).salida;
   const archivoJson = salida.replace('.csv', '.json');
 
   if (!fs.existsSync(archivoJson)) {

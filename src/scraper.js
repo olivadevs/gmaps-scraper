@@ -3,6 +3,7 @@ const { extractContacts, extraerRating } = require('./extractors');
 const { saveResults, savePartial } = require('./storage');
 const { randomDelay, log } = require('./utils');
 const { loadProgress, saveProgress, clearProgress } = require('./progress');
+const { listarZonas, resolverZona, construirBusquedas, archivosDe, ZONA_POR_DEFECTO } = require('./zonas');
 
 // ─── Validación de argumentos ────────────────────────────────────────────────
 // Un argumento mal escrito no puede arrancar en silencio la corrida completa.
@@ -13,19 +14,26 @@ const FLAGS_VALIDOS = {
   '--piloto':  'corre una muestra chica y diagnostica los selectores de Maps',
   '--reset':   'borra el progreso guardado y empieza de cero',
   '--visible': 'abre el browser en vez de correr headless',
+  '--zona=':   `plaza donde buscar (por defecto: ${ZONA_POR_DEFECTO})`,
   '--help':    'muestra esta ayuda',
   '-h':        'idem --help',
 };
 
+// --zona= lleva un valor pegado, así que no se puede comparar por igualdad.
+const esFlagValido = (a) => a in FLAGS_VALIDOS || a.startsWith('--zona=');
+
 function mostrarUso(salida) {
   salida('\nUso:');
-  salida('  npm start                corrida completa (277 búsquedas, ~18 h)');
-  salida('  npm run piloto           muestra de validación (~6 min)');
-  salida('  npm run piloto:visible   idem, con el browser a la vista');
+  salida('  npm start                     corrida completa sobre la zona por defecto');
+  salida('  npm start -- --zona=<clave>   corrida completa sobre otra zona');
+  salida('  npm run piloto                muestra de validación (~6 min)');
+  salida('  npm run piloto:visible        idem, con el browser a la vista');
   salida('\nFlags:');
   for (const [flag, desc] of Object.entries(FLAGS_VALIDOS)) {
     salida(`  ${flag.padEnd(11)}${desc}`);
   }
+  salida(`\nZonas disponibles: ${listarZonas().join(', ')}`);
+  salida('Se definen en src/zonas.js.');
   salida('\nEn "npm run <script>", la primera palabra después de run es el nombre');
   salida('del script: "npm run dev --piloto" corre dev, no el piloto.');
   salida('');
@@ -39,7 +47,7 @@ function validarArgumentos() {
     process.exit(0);
   }
 
-  const desconocidos = args.filter(a => !(a in FLAGS_VALIDOS));
+  const desconocidos = args.filter(a => !esFlagValido(a));
   if (desconocidos.length) {
     const plural = desconocidos.length > 1 ? 's' : '';
     console.error(`\n✗ Argumento${plural} desconocido${plural}: ${desconocidos.join(', ')}`);
@@ -48,115 +56,27 @@ function validarArgumentos() {
     mostrarUso(console.error);
     process.exit(1);
   }
+
+  if (!resolverZona()) {
+    const pedida = args.find(a => a.startsWith('--zona=')).slice('--zona='.length);
+    console.error(`\n✗ La zona "${pedida}" no existe.`);
+    console.error(`  Disponibles: ${listarZonas().join(', ')}`);
+    console.error('  Se definen en src/zonas.js.\n');
+    process.exit(1);
+  }
 }
 
 validarArgumentos();
 
-// ─── Matriz de búsquedas: categorías × barrios ───────────────────────────────
-// Las búsquedas se generan combinando cada barrio con su set de categorías.
-// Para achicar la corrida, comentá barrios o categorías en vez de líneas sueltas.
+const ZONA = resolverZona();
+const ARCHIVOS = archivosDe(ZONA.clave, process.argv.includes('--piloto'));
 
-// Set completo — barrios con oferta gastronómica consolidada.
-const CATEGORIAS_FULL = [
-  'restaurantes',
-  'bares',
-  'pizzerías',
-  'cervecerías',
-  'sushi',
-  'hamburgueserías',
-  'heladerías',
-  'cafeterías',
-  'bares de copas',
-];
-
-// Set reducido — barrios residenciales/periféricos. Buscar "sushi" o
-// "bares de copas" ahí devuelve sobre todo locales de otras zonas, porque
-// Google Maps ensancha el radio cuando hay pocos resultados propios.
-const CATEGORIAS_CORE = [
-  'restaurantes',
-  'bares',
-  'pizzerías',
-  'hamburgueserías',
-  'heladerías',
-  'cafeterías',
-];
-
-const BARRIOS_FULL = [
-  // ── PALERMO ──────────────────────────────────────────
-  'Palermo',
-  // ── SAN TELMO / MONSERRAT / CENTRO ───────────────────
-  'San Telmo',
-  'Monserrat',
-  'microcentro',
-  // ── BELGRANO / NÚÑEZ / COLEGIALES ────────────────────
-  'Belgrano',
-  'Núñez',
-  'Colegiales',
-  // ── VILLA CRESPO / CHACARITA ─────────────────────────
-  'Villa Crespo',
-  'Chacarita',
-  // ── RECOLETA / RETIRO ────────────────────────────────
-  'Recoleta',
-  'Retiro',
-  // ── ALMAGRO / BOEDO / CABALLITO ──────────────────────
-  'Almagro',
-  'Boedo',
-  'Caballito',
-  // ── PUERTO MADERO / LA BOCA / BARRACAS ───────────────
-  'Puerto Madero',
-  'La Boca',
-  'Barracas',
-  // ── FLORES / VILLA DEL PARQUE ────────────────────────
-  'Flores',
-  'Villa del Parque',
-  // ── SAAVEDRA / VILLA URQUIZA ─────────────────────────
-  'Saavedra',
-  'Villa Urquiza',
-];
-
-const BARRIOS_CORE = [
-  // ── SUDOESTE ─────────────────────────────────────────
-  'Mataderos',
-  'Villa Lugano',
-  'Villa Soldati',
-  'Villa Riachuelo',
-  'Parque Avellaneda',
-  'Parque Chacabuco',
-  'Nueva Pompeya',   // "Pompeya" a secas es el mismo barrio: se busca una sola vez
-  // ── OESTE ────────────────────────────────────────────
-  'Liniers',
-  'Villa Luro',
-  'Versalles',
-  'Monte Castro',
-  'Villa Real',
-  'Villa Devoto',
-  // ── CENTRO-NORTE ─────────────────────────────────────
-  'Paternal',
-];
-
-// Sub-zonas que conviene buscar aparte del barrio madre: Google Maps las trata
-// como polígonos propios y devuelve locales que "Palermo" solo no trae.
-const BUSQUEDAS_EXTRA = [
-  'restaurantes Palermo Soho Buenos Aires',
-  'restaurantes Palermo Hollywood Buenos Aires',
-  'bares Palermo Soho Buenos Aires',
-  'bares Palermo Hollywood Buenos Aires',
-];
-
-function buildSearches() {
-  const out = [];
-  for (const barrio of BARRIOS_FULL) {
-    for (const cat of CATEGORIAS_FULL) out.push(`${cat} ${barrio} Buenos Aires`);
-  }
-  for (const barrio of BARRIOS_CORE) {
-    for (const cat of CATEGORIAS_CORE) out.push(`${cat} ${barrio} Buenos Aires`);
-  }
-  out.push(...BUSQUEDAS_EXTRA);
-  return [...new Set(out)];
-}
+// ─── Búsquedas ───────────────────────────────────────────────────────────────
+// Los barrios, la ciudad y las categorías viven en src/zonas.js. Acá sólo se
+// arma la matriz de la zona elegida con --zona=.
 
 const CONFIG = {
-  searches: buildSearches(),
+  searches: construirBusquedas(ZONA),
 
   // 40 en vez de 20: la pausa de 45-90s entre búsquedas se paga igual saque 20
   // o 40 locales, así que repartirla entre más resultados abarata el costo por
@@ -168,7 +88,7 @@ const CONFIG = {
   delayBetweenSearches: [45000, 90000],
   delayAfterCaptcha: [120000, 180000],
 
-  outputFile: './resultados_caba.csv',
+  outputFile: ARCHIVOS.salida,
   headless: true,
 };
 
@@ -180,20 +100,25 @@ const CONFIG = {
 const MODO_PILOTO = process.argv.includes('--piloto');
 
 if (MODO_PILOTO) {
+  // Tres búsquedas espaciadas a lo largo de la matriz de la zona. Se toman por
+  // posición y no a mano para que el piloto funcione en cualquier zona nueva sin
+  // tener que elegirle barrios: como la lista va ordenada por barrio, tomar
+  // principio, medio y final cae en barrios y categorías distintos.
+  const todas = CONFIG.searches;
+  const muestra = [...new Set([
+    todas[0],
+    todas[Math.floor(todas.length / 2)],
+    todas[todas.length - 1],
+  ])].filter(Boolean);
+
   Object.assign(CONFIG, {
-    // Tres búsquedas de barrios y categorías distintas, para no validar los
-    // selectores contra un solo tipo de ficha.
-    searches: [
-      'restaurantes Palermo Buenos Aires',
-      'cafeterías Villa Crespo Buenos Aires',
-      'pizzerías Caballito Buenos Aires',
-    ],
+    searches: muestra,
     maxResultsPerSearch: 5,
-    // Delays más cortos que en producción: son 15 locales, no 2400, y a ese
+    // Delays más cortos que en producción: son 15 locales, no 1600, y a ese
     // volumen el riesgo de que Google se moleste es bajo.
     delayBetweenPlaces: [4000, 7000],
     delayBetweenSearches: [15000, 25000],
-    outputFile: './piloto.csv',
+    outputFile: ARCHIVOS.salida,
   });
 }
 
@@ -254,7 +179,7 @@ function diagnosticarSelectores(results) {
 async function scrapeGoogleMaps() {
   if (process.argv.includes('--reset')) clearProgress();
 
-  const { completedUrls, results: savedResults, lastSearchIndex } = loadProgress();
+  const { completedUrls, results: savedResults, lastSearchIndex } = loadProgress(CONFIG.searches);
   const allResults = [...savedResults];
   const seenUrls = new Set(completedUrls);
 
@@ -316,7 +241,7 @@ async function scrapeGoogleMaps() {
             allResults.push(data);
             seenUrls.add(nuevos[i]);
             log(`   ✓ ${data.nombre} | Mail: ${data.email || '-'} | WA: ${data.whatsapp || '-'}`);
-            saveProgress(allResults, [...seenUrls], s);
+            saveProgress(allResults, [...seenUrls], s, CONFIG.searches);
             savePartial(allResults, CONFIG.outputFile);
           } else {
             log(`   ⚠️  Sin nombre — selectores quizá desactualizados.`);
@@ -326,6 +251,19 @@ async function scrapeGoogleMaps() {
         }
         await randomDelay(...CONFIG.delayBetweenPlaces);
       }
+
+      // La búsqueda terminó: recién acá avanza el índice, aunque no haya
+      // aportado ni un local nuevo. Antes saveProgress se llamaba SÓLO dentro
+      // del loop de locales, así que una búsqueda cuyos resultados ya estaban
+      // todos vistos no movía lastSearchIndex — y al retomar se repetían decenas
+      // de búsquedas de 45-90s cada una para no encontrar nada. Con 9 categorías
+      // por barrio ese caso es la norma, no la excepción: en la corrida de CABA
+      // el promedio fue de menos de 6 locales nuevos por búsqueda.
+      //
+      // Las que se saltean por bloqueo o por error de recolección NO llegan acá
+      // (salen por `continue`), y es a propósito: esas no se scrapearon de
+      // verdad, así que conviene reintentarlas en la próxima corrida.
+      saveProgress(allResults, [...seenUrls], s + 1, CONFIG.searches);
 
       if (s < CONFIG.searches.length - 1) {
         const [min, max] = CONFIG.delayBetweenSearches;
