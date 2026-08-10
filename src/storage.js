@@ -7,7 +7,11 @@ const path = require('path');
 const HEADERS = [
   'nombre', 'categoria', 'direccion', 'telefono',
   'email', 'whatsapp', 'instagram',
-  'website', 'tipoSitio', 'rating', 'url', 'fechaScraping',
+  'website', 'tipoSitio', 'rating',
+  // Agrupación de cadenas: filtrando esContactoPrincipal=true queda la lista de
+  // contacto sin repetirle 19 veces al mismo dueño.
+  'grupo', 'localesEnGrupo', 'esContactoPrincipal',
+  'url', 'fechaScraping',
 ];
 
 function toCsv(results) {
